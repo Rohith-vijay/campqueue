@@ -1,0 +1,303 @@
+# CampQueue: patient registration and token queue for free medical camps
+
+CampQueue is a MERN application that replaces the paper register and shouted token numbers at free medical camps run by NGOs.
+
+**The problem.** At a typical one-day free medical camp, 200–500 people arrive in the first two hours. Volunteers write names in a notebook and hand out paper slips. Doctors at each desk have no idea who is next. Tokens get duplicated across desks, elderly patients who step out lose their place, and at the end of the day nobody knows how many people each department actually saw, which is the number the NGO needs for its report.
+
+**What CampQueue does.** Front-desk volunteers register a patient in under 20 seconds and the system issues a department-specific token (`GM-12`, `E-4`). Each doctor's desk has a live queue with a **Call next** button. No-shows can be skipped and re-queued, and a dashboard shows how many patients each department registered, is serving and completed.
+
+![Queue board](docs/screenshots/04-queue.png)
+
+---
+
+## Features
+
+| Area | What it does |
+|---|---|
+| **Accounts** | JWT login and registration. The first account becomes **admin**; later ones are **volunteers**. Passwords are hashed with bcrypt. |
+| **Camps** (admin) | Create camps with a date, location and list of departments. Move a camp through `upcoming → active → completed`. Delete an empty camp. |
+| **Registration** | Patient form (name, age, gender, optional mobile, department, symptoms) with inline validation. Issues a token per department, e.g. `GM-4`. |
+| **Queue board** | One column per department: **Call next** (lowest waiting token), **Done**, **No-show/Skip**, **Re-queue**. Refreshes every 10 seconds. |
+| **Patients** | Search by name, phone or token number, filter by status and department, paginated. |
+| **Dashboard** | Totals per status plus a stacked bar per department, computed with one MongoDB aggregation. |
+
+### User workflows
+1. **Admin** logs in → creates a camp with departments → clicks **Start camp** on the day.
+2. **Front-desk volunteer** opens the camp → registers each patient → reads out the token shown on screen.
+3. **Desk volunteer / doctor** opens the **Queue board** → **Call next** → **Done** when the consultation ends, or **No-show** if the patient isn't there.
+4. **Admin** checks the **Dashboard** for the camp report → **Mark completed** closes registration.
+
+---
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| Database | MongoDB with Mongoose 9 (schemas, validation, indexes, aggregation) |
+| Backend | Node.js 22, Express 5, express-validator, jsonwebtoken, bcryptjs, helmet, cors, express-rate-limit |
+| Frontend | React 19, React Router 7, Axios, Vite 8, plain CSS (no UI framework) |
+| Testing | `node:test` + Supertest + mongodb-memory-server (API), Vitest + React Testing Library (UI), Playwright (end-to-end smoke test) |
+| Tooling | oxlint, GitHub Actions CI, Code0 VS Code extension |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Client["React (Vite)"]
+    P[Pages] --> C[Components]
+    C --> API[api/endpoints.js]
+    API --> AX[Axios instance<br/>JWT + error interceptors]
+    AC[AuthContext] --- AX
+  end
+  AX -- "/api (JSON)" --> R
+  subgraph Server["Express API"]
+    R[routes] --> V[validators<br/>express-validator]
+    V --> MW[auth middleware<br/>JWT + roles]
+    MW --> CT[controllers]
+    CT --> S[services<br/>business rules]
+    S --> M[Mongoose models]
+    EH[central error handler]
+  end
+  M --> DB[(MongoDB)]
+```
+
+The backend is split into **routes → validators → controllers → services → models**:
+
+- **Routes** only wire URLs to middleware and handlers.
+- **Validators** reject bad input before any database work.
+- **Controllers** translate HTTP into service calls and choose status codes.
+- **Services** hold the business rules: token numbering, the queue state machine, department checks.
+- **The error handler** maps every error (validation, bad ObjectId, duplicate key, bad JSON, `ApiError`) to one response shape:
+
+```json
+{ "success": false, "error": { "message": "Validation failed", "details": [{ "field": "age", "message": "Age must be between 0 and 120" }] } }
+```
+
+### Data model
+
+| Collection | Key fields | Notes |
+|---|---|---|
+| `users` | name, email (unique), passwordHash (`select: false`), role | Hash stripped from JSON output |
+| `camps` | name, location, date, departments[], status | Departments must be non-empty and unique (case-insensitive) |
+| `patients` | camp, name, age, gender, phone, department, symptoms, tokenNumber, status, calledAt, completedAt | Unique index on `(camp, department, tokenNumber)` |
+| `counters` | `_id = "<campId>:<department>"`, seq | Atomic token sequence |
+
+### Design decisions worth calling out
+
+**1. Token numbers come from an atomic counter, not `max(token) + 1`.**
+If two volunteers register a patient for the same department at the same moment, a read-then-write approach gives both the same token. `Counter.next()` uses `findOneAndUpdate({ $inc: { seq: 1 } }, { upsert: true })`, which MongoDB executes atomically. The unique compound index acts as a safety net. A test fires 15 registrations in parallel and asserts tokens 1–15 with no duplicates.
+
+**2. "Call next" is a single atomic operation.**
+`findOneAndUpdate({ status: 'waiting' }, { status: 'in_consultation' }, { sort: { tokenNumber: 1 } })` both finds the next patient and claims them. Two doctors pressing **Call next** at the same instant get two different patients. This is also covered by a test.
+
+**3. The queue is an explicit state machine.**
+`ALLOWED_TRANSITIONS` in `server/src/utils/constants.js` lists the legal moves:
+
+```
+waiting ──► in_consultation ──► completed
+   │  ▲              │
+   ▼  │              ▼
+  skipped ◄──────────┘
+```
+
+Status updates are conditional on the status that was validated (`{ _id, status: current }`), so a stale screen can't overwrite someone else's change. The client gets a `409`, re-fetches and shows a clear message.
+
+**4. Data integrity rules live on the server.**
+The server enforces all of these:
+- An admin can't remove a department that already has patients.
+- A camp with patients can't be deleted.
+- A completed camp rejects new registrations.
+- Patients can only be called in an active camp.
+
+---
+
+## Project structure
+
+```
+campqueue/
+├── server/
+│   ├── src/
+│   │   ├── app.js              # Express app factory (imported by tests)
+│   │   ├── server.js           # DB connect + listen + graceful shutdown
+│   │   ├── config/             # env loading, DB connection
+│   │   ├── models/             # User, Camp, Patient, Counter
+│   │   ├── validators/         # express-validator rule chains
+│   │   ├── middleware/         # auth (JWT/roles), validate, errorHandler
+│   │   ├── controllers/        # HTTP layer
+│   │   ├── services/           # business logic
+│   │   ├── routes/             # URL map
+│   │   ├── utils/              # ApiError, asyncHandler, constants
+│   │   └── scripts/seed.js     # demo data
+│   └── tests/                  # API integration tests (in-memory MongoDB)
+├── client/
+│   └── src/
+│       ├── api/                # axios instance, endpoint functions, error helpers
+│       ├── context/            # AuthContext (session restore, logout on 401)
+│       ├── pages/              # Login, Camps, CampDetail
+│       ├── components/         # RegisterPatientForm, QueueBoard, PatientTable, CampStats, …
+│       └── utils/              # client-side validation, formatting
+├── e2e/smoke_test.py           # Playwright end-to-end run
+└── docs/screenshots/
+```
+
+---
+
+## Setup and installation
+
+**Prerequisites:** Node.js 20 or newer (22 recommended) and MongoDB 6 or newer, running locally or on MongoDB Atlas.
+
+```bash
+git clone https://github.com/Rohith-vijay/campqueue.git
+cd campqueue
+npm install            # installs the root helper (concurrently)
+npm run install:all    # installs server and client dependencies
+
+cp server/.env.example server/.env
+# edit server/.env: set MONGO_URI and a long random JWT_SECRET
+```
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `5000` | API port |
+| `MONGO_URI` | `mongodb://127.0.0.1:27017/campqueue` | Local or Atlas connection string |
+| `JWT_SECRET` | *(required in production)* | Signs login tokens |
+| `JWT_EXPIRES_IN` | `8h` | One camp day |
+| `CLIENT_ORIGIN` | `http://localhost:5173` | CORS allow-list |
+
+## Running the application
+
+```bash
+npm run seed   # optional: demo camps, patients and two accounts (wipes CampQueue collections)
+npm run dev    # API on :5000 and React on :5173
+```
+
+Open **http://localhost:5173**.
+
+| Demo account | Email | Password |
+|---|---|---|
+| Admin | `admin@campqueue.dev` | `Admin@1234` |
+| Volunteer | `volunteer@campqueue.dev` | `Volunteer@1234` |
+
+You can also run the two halves separately with `npm run dev` inside `server/` and inside `client/`.
+
+### API reference
+
+All routes are under `/api`. Every route except `health`, `auth/register` and `auth/login` needs `Authorization: Bearer <token>`.
+
+| Method | Path | Role | Description |
+|---|---|---|---|
+| GET | `/health` | public | Liveness check |
+| POST | `/auth/register` | public | Create account (first user becomes admin) |
+| POST | `/auth/login` | public | Get a JWT |
+| GET | `/auth/me` | any | Current user |
+| GET | `/camps` | any | List camps |
+| POST | `/camps` | admin | Create camp |
+| GET | `/camps/:id` | any | Camp details |
+| PATCH | `/camps/:id` | admin | Update fields or status |
+| DELETE | `/camps/:id` | admin | Delete (only if it has no patients) |
+| GET | `/camps/:id/stats` | any | Counts by department and status |
+| GET | `/camps/:campId/patients` | any | `?q=&status=&department=&page=&limit=` |
+| POST | `/camps/:campId/patients` | any | Register a patient and issue a token |
+| POST | `/camps/:campId/queue/call-next` | any | `{ department }` claims the next waiting patient |
+| PATCH | `/patients/:id/status` | any | `{ status }`, which must be a legal transition |
+
+Status codes: `400` validation or bad id · `401` no or expired token · `403` wrong role · `404` not found or empty queue · `409` business-rule conflict (illegal transition, duplicate, camp closed).
+
+---
+
+## Testing
+
+```bash
+npm test                    # both suites
+npm test --prefix server    # 30 API integration tests (starts its own in-memory MongoDB)
+npm test --prefix client    # 11 unit/component tests
+```
+
+**API tests** (`server/tests/`) run against a real `mongod` from mongodb-memory-server, so indexes, aggregations and atomic updates are actually exercised. They cover:
+
+- **Auth:** role bootstrap, the password hash is never returned, validation details, duplicate email, wrong password, missing or garbage token, JSON 404, malformed JSON returning 400.
+- **Camps:** CRUD, volunteers blocked with 403, validation, case-insensitive duplicate departments, invalid vs. unknown ids (400 vs. 404), delete and department-removal guards.
+- **Patients and queue:** sequential tokens per department, **15 concurrent registrations with no duplicate tokens**, **2 concurrent call-next requests getting different patients**, every legal and illegal transition, completed-camp guard, search, filter and pagination, regex-special search input, aggregation counts, and a direct database read to confirm persistence.
+
+**UI tests** (`client/src/**/*.test.*`) cover the validation rules and `RegisterPatientForm`: it blocks an empty submit, sends the right payload, shows the issued token, resets for the next patient, and displays the server's error message.
+
+**End-to-end** (`e2e/smoke_test.py`, Playwright) logs in with a wrong and then a correct password, checks form validation, registers a patient, calls the next patient in two departments, marks one done, searches by phone, checks the dashboard numbers, reloads to confirm the session persists, hits the 404 page and renders the mobile layout. The screenshots below come from this run.
+
+### Bugs found and fixed during testing
+1. **Unknown `/api/*` routes returned 401 instead of 404.** `router.use(requireAuth)` ran before the 404 handler. Fixed by scoping auth to `/camps` and `/patients`, which a test now covers.
+2. **Pagination values arrived as strings under Express 5.** `req.query` is re-parsed on every access in Express 5, so express-validator's `.toInt()` sanitising was lost. Fixed by reading filters with `matchedData()`.
+3. **Jest could not handshake with the MongoDB 7 driver** ("Missing required sub-document 'driver'") because of Jest's VM sandbox. A plain Node connection worked, so the API tests moved to Node's built-in `node:test` runner with the `expect` library.
+4. **Mongoose 9 deprecation:** replaced `{ new: true }` with `{ returnDocument: 'after' }`.
+5. **Cramped mobile header:** the user's name is hidden below 760px.
+
+---
+
+## Screenshots
+
+| Login with error handling | Camps |
+|---|---|
+| ![](docs/screenshots/01-login.png) | ![](docs/screenshots/02-camps.png) |
+| **Registration and token** | **Queue board** |
+| ![](docs/screenshots/03-register.png) | ![](docs/screenshots/04-queue.png) |
+| **Patients (search, filter, pagination)** | **Dashboard** |
+| ![](docs/screenshots/05-patients.png) | ![](docs/screenshots/06-dashboard.png) |
+
+<p align="center"><img src="docs/screenshots/07-mobile.png" width="300" alt="Mobile queue board"/></p>
+
+<!-- Optional: add a 1–2 minute demo video link (Loom or YouTube) here -->
+
+---
+
+## AI development experience: Code0
+
+<!--
+  ✏️ FILL THIS SECTION IN YOURSELF after doing each task in VS Code with Code0.
+  Describe only what actually happened. Keep the prompt you used, what Code0
+  produced, what you changed, and how you verified it. Delete this comment when done.
+-->
+
+I used the **Code0 VS Code extension** while developing CampQueue. I used it for _[understanding unfamiliar parts of the codebase / refactoring / writing tests / adding features / debugging]_. My rule was that nothing Code0 produced went in until I had read it and verified it with tests, the linter or a manual run.
+
+### Tasks where I used Code0
+
+#### 1. _[Task title, e.g. "Understanding the atomic token counter"]_
+- **What I asked Code0:** _[prompt]_
+- **How it helped:** _[what it explained or generated]_
+- **What I verified myself:** _[e.g. read `Counter.js`, ran the concurrent-registration test, checked the unique index in Compass]_
+- **Outcome:** _[what changed, or what you learned]_
+
+#### 2. _[Task title]_
+- **What I asked Code0:** …
+- **How it helped:** …
+- **What I verified myself:** …
+- **Outcome:** …
+
+#### 3. _[Task title]_
+- **What I asked Code0:** …
+- **How it helped:** …
+- **What I verified myself:** …
+- **Outcome:** …
+
+<!-- Add #4 and #5 if you did them -->
+
+### Reflections
+_[2–4 sentences: where Code0 saved time, where it was wrong or needed correcting, and how you'd use it next time.]_
+
+---
+
+## Known limitations
+
+- **No real-time push.** Queue screens poll every 10 seconds. Socket.IO or server-sent events would make "Call next" appear instantly on every screen.
+- **Open registration and the first-user-is-admin rule** are fine for a demo. A real deployment needs invite-only accounts and an admin screen to manage roles; there's no role-change endpoint yet.
+- **The JWT is kept in `localStorage`.** That's simple, but an XSS bug could read it. An httpOnly cookie with CSRF protection is safer.
+- **The queue board loads up to 100 patients per status.** Very large camps would need per-department pagination.
+- **No offline mode.** Camps in rural areas often have patchy internet. A PWA with an IndexedDB queue that syncs later would help.
+- **Mobile numbers are validated for India only** (10 digits starting with 6–9).
+- **No audit trail** of which volunteer changed which status (`registeredBy` is stored, status changes aren't).
+- **Three oxlint `set-state-in-effect` warnings** remain in components that fetch data inside `useEffect`. They don't affect behaviour, and a shared data-fetching hook would remove them.
+
+## License
+
+MIT

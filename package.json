@@ -1,0 +1,15 @@
+{
+  "name": "campqueue",
+  "private": true,
+  "description": "MERN app for patient registration and token queues at free medical camps",
+  "scripts": {
+    "install:all": "npm install --prefix server && npm install --prefix client",
+    "dev": "concurrently -n api,web -c green,cyan \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
+    "seed": "npm run seed --prefix server",
+    "test": "npm test --prefix server && npm test --prefix client"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  },
+  "license": "MIT"
+}
