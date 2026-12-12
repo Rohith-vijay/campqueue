@@ -3,6 +3,7 @@ import { patientApi } from '../api/endpoints'
 import { getErrorMessage } from '../api/client'
 import { STATUS_LABELS, formatTime, tokenLabel } from '../utils/format'
 import { Alert, EmptyState, StatusBadge } from './ui'
+import useAsync from '../hooks/useAsync'
 
 const PAGE_SIZE = 10
 
@@ -10,9 +11,21 @@ export default function PatientTable({ camp, refreshKey }) {
   const [filters, setFilters] = useState({ q: '', status: '', department: '' })
   const [debouncedQ, setDebouncedQ] = useState('')
   const [page, setPage] = useState(1)
-  const [result, setResult] = useState({ data: [], meta: { total: 0, pages: 1 } })
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+
+  const { data: result, loading, error } = useAsync(
+    async () => {
+      const params = { page, limit: PAGE_SIZE }
+      if (debouncedQ) params.q = debouncedQ
+      if (filters.status) params.status = filters.status
+      if (filters.department) params.department = filters.department
+      return patientApi.list(camp._id, params)
+    },
+    [camp._id, page, debouncedQ, filters.status, filters.department, refreshKey],
+    { data: [], meta: { total: 0, pages: 1 } },
+  )
+
+  const { data: patients, meta } = result
+  const errorMsg = error ? getErrorMessage(error) : ''
 
   // Wait for the user to stop typing before searching.
   useEffect(() => {
@@ -20,30 +33,10 @@ export default function PatientTable({ camp, refreshKey }) {
     return () => clearTimeout(id)
   }, [filters.q])
 
-  useEffect(() => {
-    let cancelled = false // ignore responses that arrive after a newer request
-    setLoading(true)
-    const params = { page, limit: PAGE_SIZE }
-    if (debouncedQ) params.q = debouncedQ
-    if (filters.status) params.status = filters.status
-    if (filters.department) params.department = filters.department
-
-    patientApi
-      .list(camp._id, params)
-      .then((res) => !cancelled && (setResult(res), setError('')))
-      .catch((err) => !cancelled && setError(getErrorMessage(err)))
-      .finally(() => !cancelled && setLoading(false))
-    return () => {
-      cancelled = true
-    }
-  }, [camp._id, page, debouncedQ, filters.status, filters.department, refreshKey])
-
   const onFilter = (e) => {
     setFilters((f) => ({ ...f, [e.target.name]: e.target.value }))
     setPage(1)
   }
-
-  const { data: patients, meta } = result
 
   return (
     <div className="card">
@@ -72,7 +65,7 @@ export default function PatientTable({ camp, refreshKey }) {
         </select>
       </div>
 
-      <Alert>{error}</Alert>
+      <Alert>{errorMsg}</Alert>
 
       {!loading && patients.length === 0 ? (
         <EmptyState title="No patients match">Try clearing the filters.</EmptyState>

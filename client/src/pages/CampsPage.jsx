@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { campApi } from '../api/endpoints'
 import { getErrorMessage } from '../api/client'
@@ -6,34 +6,19 @@ import { useAuth } from '../context/AuthContext'
 import { formatDate } from '../utils/format'
 import { Alert, EmptyState, StatusBadge } from '../components/ui'
 import CampForm from '../components/CampForm'
+import useAsync from '../hooks/useAsync'
 
 export default function CampsPage() {
   const { isAdmin } = useAuth()
-  const [camps, setCamps] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
   const [showForm, setShowForm] = useState(false)
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      setCamps(await campApi.list())
-      setError('')
-    } catch (err) {
-      setError(getErrorMessage(err))
-    } finally {
-      setLoading(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    load()
-  }, [load])
+  const { data: camps = [], loading, error, refetch } = useAsync(() => campApi.list(), [], [])
 
   async function createCamp(body) {
     await campApi.create(body)
     setShowForm(false)
-    await load()
+    // The camp is already saved; a failed list reload shows in the page's own error alert.
+    await refetch().catch(() => {})
   }
 
   return (
@@ -51,7 +36,7 @@ export default function CampsPage() {
       </div>
 
       {showForm && <CampForm onSubmit={createCamp} onCancel={() => setShowForm(false)} />}
-      <Alert>{error}</Alert>
+      <Alert>{error ? getErrorMessage(error) : ''}</Alert>
 
       {loading ? (
         <p className="muted">Loading camps…</p>

@@ -1,48 +1,56 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { patientApi } from '../api/endpoints'
 import { getErrorMessage } from '../api/client'
 import { formatTime, tokenLabel } from '../utils/format'
 import { Alert } from './ui'
+import useAsync from '../hooks/useAsync'
 
 const REFRESH_MS = 10000
 
 /** Groups the live queue by department, one column per desk. */
 export default function QueueBoard({ camp, refreshKey }) {
-  const [patients, setPatients] = useState([])
-  const [error, setError] = useState('')
+  const [actionError, setActionError] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(null)
 
-  const load = useCallback(async () => {
-    try {
+  const { data: patients, error: listError, refetch } = useAsync(
+    async () => {
       const statuses = ['waiting', 'in_consultation', 'skipped']
       const results = await Promise.all(
         statuses.map((status) => patientApi.list(camp._id, { status, limit: 100 })),
       )
-      setPatients(results.flatMap((r) => r.data))
-      setError('')
-    } catch (err) {
-      setError(getErrorMessage(err))
-    }
-  }, [camp._id])
+      return results.flatMap((r) => r.data)
+    },
+    [camp._id, refreshKey],
+    [],
+  )
 
-  // Poll so several volunteers' screens stay roughly in sync.
+  const error = actionError || (listError ? getErrorMessage(listError) : '')
+
+  // Poll every 10s so several volunteers' screens stay roughly in sync.
+  // The initial load and loads on camp/refreshKey change are handled by
+  // the hook's deps above.
   useEffect(() => {
-    load()
-    const id = setInterval(load, REFRESH_MS)
+    const id = setInterval(() => {
+      refetch().catch(() => {
+        /* the hook already recorded the failure in its own error state */
+      })
+    }, REFRESH_MS)
     return () => clearInterval(id)
-  }, [load, refreshKey])
+  }, [refetch])
 
   async function run(key, action, successMessage) {
     setBusy(key)
-    setError('')
+    setActionError('')
     try {
       const result = await action()
       if (successMessage) setNotice(successMessage(result))
-      await load()
+      await refetch()
     } catch (err) {
-      setError(getErrorMessage(err))
-      await load() // our view may be stale, e.g. someone else already moved this patient
+      setActionError(getErrorMessage(err))
+      // Our view may be stale (e.g. someone else already moved this patient), so reload.
+      // A failed reload is already recorded in the hook's error state; don't rethrow it.
+      await refetch().catch(() => {})
     } finally {
       setBusy(null)
     }
@@ -67,7 +75,7 @@ export default function QueueBoard({ camp, refreshKey }) {
             : 'This camp is completed.'}
         </Alert>
       )}
-      <Alert onClose={() => setError('')}>{error}</Alert>
+      <Alert onClose={() => setActionError('')}>{error}</Alert>
       <Alert type="success" onClose={() => setNotice('')}>
         {notice}
       </Alert>

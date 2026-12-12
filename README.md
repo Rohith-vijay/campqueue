@@ -137,6 +137,7 @@ campqueue/
 │       ├── context/            # AuthContext (session restore, logout on 401)
 │       ├── pages/              # Login, Camps, CampDetail
 │       ├── components/         # RegisterPatientForm, QueueBoard, PatientTable, CampStats, …
+│       ├── hooks/              # useAsync: shared data fetching (loading, errors, stale responses, refetch)
 │       └── utils/              # client-side validation, formatting
 ├── e2e/smoke_test.py           # Playwright end-to-end run
 └── docs/screenshots/
@@ -212,7 +213,7 @@ Status codes: `400` validation or bad id · `401` no or expired token · `403` w
 ```bash
 npm test                    # both suites
 npm test --prefix server    # 30 API integration tests (starts its own in-memory MongoDB)
-npm test --prefix client    # 11 unit/component tests
+npm test --prefix client    # 33 unit, hook and component tests
 ```
 
 **API tests** (`server/tests/`) run against a real `mongod` from mongodb-memory-server, so indexes, aggregations and atomic updates are actually exercised. They cover:
@@ -221,7 +222,12 @@ npm test --prefix client    # 11 unit/component tests
 - **Camps:** CRUD, volunteers blocked with 403, validation, case-insensitive duplicate departments, invalid vs. unknown ids (400 vs. 404), delete and department-removal guards.
 - **Patients and queue:** sequential tokens per department, **15 concurrent registrations with no duplicate tokens**, **2 concurrent call-next requests getting different patients**, every legal and illegal transition, completed-camp guard, search, filter and pagination, regex-special search input, aggregation counts, and a direct database read to confirm persistence.
 
-**UI tests** (`client/src/**/*.test.*`) cover the validation rules and `RegisterPatientForm`: it blocks an empty submit, sends the right payload, shows the issued token, resets for the next patient, and displays the server's error message.
+**UI tests** (`client/src/**/*.test.*`) cover:
+
+- **Validation rules.**
+- **`RegisterPatientForm`:** blocks an empty submit, sends the right payload, shows the issued token, resets for the next patient, and displays the server's error message.
+- **The `useAsync` hook:** loading and error states, ignoring a slow response that arrives after a newer one, refetching, and no updates after unmount.
+- **`CampsPage`, `PatientTable` and `QueueBoard`:** the 300 ms search debounce, pagination, resetting to page 1 when a filter changes, the 10-second queue auto-refresh stopping on unmount, and call-next and status actions.
 
 **End-to-end** (`e2e/smoke_test.py`, Playwright) logs in with a wrong and then a correct password, checks form validation, registers a patient, calls the next patient in two departments, marks one done, searches by phone, checks the dashboard numbers, reloads to confirm the session persists, hits the 404 page and renders the mobile layout. The screenshots below come from this run.
 
@@ -296,7 +302,6 @@ _[2–4 sentences: where Code0 saved time, where it was wrong or needed correcti
 - **No offline mode.** Camps in rural areas often have patchy internet. A PWA with an IndexedDB queue that syncs later would help.
 - **Mobile numbers are validated for India only** (10 digits starting with 6–9).
 - **No audit trail** of which volunteer changed which status (`registeredBy` is stored, status changes aren't).
-- **Three oxlint `set-state-in-effect` warnings** remain in components that fetch data inside `useEffect`. They don't affect behaviour, and a shared data-fetching hook would remove them.
 
 ## License
 
