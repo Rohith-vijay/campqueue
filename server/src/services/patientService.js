@@ -17,6 +17,11 @@ function resolveDepartment(camp, department) {
   return match;
 }
 
+/** Build a case-insensitive regex that matches the exact department value. */
+function departmentFilter(department) {
+  return { $regex: `^${escapeRegex(department)}$`, $options: 'i' };
+}
+
 async function registerPatient(campId, data, userId) {
   const camp = await getCampOrThrow(campId);
   if (camp.status === CAMP_STATUS.COMPLETED) {
@@ -41,7 +46,7 @@ async function listPatients(campId, { status, department, q, page = 1, limit = 2
 
   const filter = { camp: campId };
   if (status) filter.status = status;
-  if (department) filter.department = department;
+  if (department) filter.department = departmentFilter(department);
   if (q) {
     const rx = new RegExp(escapeRegex(q), 'i');
     const or = [{ name: rx }, { phone: rx }];

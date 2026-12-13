@@ -212,7 +212,7 @@ Status codes: `400` validation or bad id · `401` no or expired token · `403` w
 
 ```bash
 npm test                    # both suites
-npm test --prefix server    # 30 API integration tests (starts its own in-memory MongoDB)
+npm test --prefix server    # 31 API integration tests (starts its own in-memory MongoDB)
 npm test --prefix client    # 33 unit, hook and component tests
 ```
 
@@ -220,7 +220,7 @@ npm test --prefix client    # 33 unit, hook and component tests
 
 - **Auth:** role bootstrap, the password hash is never returned, validation details, duplicate email, wrong password, missing or garbage token, JSON 404, malformed JSON returning 400.
 - **Camps:** CRUD, volunteers blocked with 403, validation, case-insensitive duplicate departments, invalid vs. unknown ids (400 vs. 404), delete and department-removal guards.
-- **Patients and queue:** sequential tokens per department, **15 concurrent registrations with no duplicate tokens**, **2 concurrent call-next requests getting different patients**, every legal and illegal transition, completed-camp guard, search, filter and pagination, regex-special search input, aggregation counts, and a direct database read to confirm persistence.
+- **Patients and queue:** sequential tokens per department, **15 concurrent registrations with no duplicate tokens**, **2 concurrent call-next requests getting different patients**, every legal and illegal transition, completed-camp guard, search, filter (including case-insensitive department matching) and pagination, regex-special search input, aggregation counts, and a direct database read to confirm persistence.
 
 **UI tests** (`client/src/**/*.test.*`) cover:
 
@@ -237,6 +237,8 @@ npm test --prefix client    # 33 unit, hook and component tests
 3. **Jest could not handshake with the MongoDB 7 driver** ("Missing required sub-document 'driver'") because of Jest's VM sandbox. A plain Node connection worked, so the API tests moved to Node's built-in `node:test` runner with the `expect` library.
 4. **Mongoose 9 deprecation:** replaced `{ new: true }` with `{ returnDocument: 'after' }`.
 5. **Cramped mobile header:** the user's name is hidden below 760px.
+6. **The department filter was case-sensitive.** Registration matched departments case-insensitively, but listing used an exact match, so `?department=eye` missed patients stored under `Eye`. Found with Code0 and fixed with an escaped, anchored, case-insensitive match plus a regression test (see the Code0 section).
+7. **Failed reloads became unhandled promise rejections** after queue actions and camp creation (introduced during the `useAsync` refactor and caught in review).
 
 ---
 
@@ -258,38 +260,48 @@ npm test --prefix client    # 33 unit, hook and component tests
 
 ## AI development experience: Code0
 
-<!--
-  ✏️ FILL THIS SECTION IN YOURSELF after doing each task in VS Code with Code0.
-  Describe only what actually happened. Keep the prompt you used, what Code0
-  produced, what you changed, and how you verified it. Delete this comment when done.
--->
+I used the **Code0 (CodeZero) VS Code extension** by Frigga Labs, running in agent mode on a free OpenRouter model, for three tasks: **understanding** the codebase, a **refactor with tests**, and **finding and fixing a bug**.
 
-I used the **Code0 VS Code extension** while developing CampQueue. I used it for _[understanding unfamiliar parts of the codebase / refactoring / writing tests / adding features / debugging]_. My rule was that nothing Code0 produced went in until I had read it and verified it with tests, the linter or a manual run.
+My rule for every task: nothing Code0 produced went in until it had been read against the actual code and checked with the test suite and the linter. Each task below lists what that review turned up, including where Code0 was wrong.
 
 ### Tasks where I used Code0
 
-#### 1. _[Task title, e.g. "Understanding the atomic token counter"]_
-- **What I asked Code0:** _[prompt]_
-- **How it helped:** _[what it explained or generated]_
-- **What I verified myself:** _[e.g. read `Counter.js`, ran the concurrent-registration test, checked the unique index in Compass]_
-- **Outcome:** _[what changed, or what you learned]_
+#### 1. Understanding how token numbers are issued
+- **What I asked Code0:** *"Explain how a patient gets a token number in this project, from the React form to MongoDB. Why is there a separate Counter collection instead of using max(tokenNumber) + 1?"*
+- **How it helped:** In about a minute (13 tool calls) it read six files, from `RegisterPatientForm.jsx` and `endpoints.js` through `patientService.js`, `Counter.js` and `Patient.js` to `patients.test.js`. It traced the request end to end. It explained the read-then-write race with a side-by-side example of two volunteers registering at once, and pointed to the atomic `$inc` and the unique compound index as the two layers of protection.
+- **What I verified:**
+  - Every file and line number it cited was correct.
+  - I ran the concurrency test (`node --test --test-name-pattern="concurrent" tests/patients.test.js`), which passes.
+  - Reading its answer against the code showed four problems:
+    1. It said the UI shows "Eye-7"; `tokenLabel()` actually produces **E-7**.
+    2. It skipped the validator, `requireAuth` and controller layers between the route and the service.
+    3. Its argument that max+1 "wouldn't work anyway" across departments is weak: a max+1 query can be filtered by camp and department. The real reason is the race.
+    4. It missed a trade-off. `Counter.next()` runs before `Patient.create()`, so if the create fails, that token number is used up and **left as a gap**. That's acceptable for a queue, and strict numbering would need a transaction.
+- **Outcome:** No code change, but a clear, checked understanding of why both the counter and the unique index exist.
 
-#### 2. _[Task title]_
-- **What I asked Code0:** …
-- **How it helped:** …
-- **What I verified myself:** …
-- **Outcome:** …
+#### 2. Refactoring data fetching into a reusable, tested hook
+- **What I asked Code0:** *"CampsPage, QueueBoard and PatientTable fetch data in useEffect and call setState synchronously, which triggers the oxlint react(set-state-in-effect) warning. Create a reusable useAsync hook … that handles loading, error, data, ignoring stale responses, and a refetch function. Then refactor these three components to use it. Keep the existing behaviour: PatientTable's search debounce and pagination, and QueueBoard's 10-second auto-refresh."*
+- **How it helped:** It produced `client/src/hooks/useAsync.js`, moved all three components onto it, and wrote **22 new tests**: 6 for the hook, 3 for `CampsPage`, 6 for `PatientTable` and 7 for `QueueBoard`. The hook ignores responses that arrive after a newer request, doesn't update after unmount, and avoids the lint rule by updating its loading state during render when its inputs change.
+- **What I verified:**
+  - **The process was slow and messy:** 38 minutes, about 800k tokens and 87 tool calls. Several intermediate versions were broken (missing imports, a default/named import mismatch, `QueueBoard` holding list state that never updated). Its delete commands also failed on Windows. It noticed and fixed all of these itself.
+  - **Reviewing the final code found a bug it had introduced:** after a queue action, `QueueBoard` now called `await refetch()` inside a `catch`, so a failed reload became an **unhandled promise rejection**. `CampsPage.createCamp` had the same pattern, and would show an error even though the camp had been saved. Both were fixed by catching the failed reload, which the hook already records in its error state.
+  - **Its summary contained a false claim:** that `CampStats` had "remaining warnings". The original lint run flagged only the three files above.
+  - I ran `npm run lint` (0 warnings) and `npm test` myself; CI also passed on GitHub.
+- **Outcome:** Lint warnings went from **3 to 0** and client tests from **11 to 33**, with the data-fetching logic in one tested place instead of three copies. The trade-off is a roughly 100-line hook in place of three short effects.
 
-#### 3. _[Task title]_
-- **What I asked Code0:** …
-- **How it helped:** …
-- **What I verified myself:** …
-- **Outcome:** …
-
-<!-- Add #4 and #5 if you did them -->
+#### 3. Finding and fixing the department-filter bug
+- **What I asked Code0:** *"Review server/src/services/patientService.js for edge cases. Is the department filter in listPatients consistent with how registerPatient matches departments?"*
+- **How it helped:** It found the inconsistency. Registration matches departments case-insensitively and stores the camp's spelling, but the list filter used an exact match, so `?department=eye` returned nothing for patients stored under `Eye`. It fixed this with a case-insensitive filter that escapes the input before building the regex and anchors it to the whole value, and added a regression test.
+- **What I verified:**
+  - **The fix is injection-safe:** the input is escaped and the pattern anchored with `^…$`.
+  - **The test really catches the bug.** Code0 wrote the test together with the fix, so nothing showed it failing first. I temporarily removed the fix and confirmed the new test **fails**, then restored it and confirmed it **passes**.
+  - **Its justification had two weak points.** It said the unique index on `(camp, department, tokenNumber)` "still bounds results", but that index prevents duplicate tokens and is irrelevant to this query. It also argued the only alternative was rejecting unknown departments with a 400. A better alternative exists: `listPatients` already loads the camp, so it could map `eye` to the canonical `Eye` and use an exact match, which can use the index. At camp scale the difference doesn't matter, so the regex fix stays.
+- **Outcome:** The department filter now behaves the same way as registration, and server tests went from **30 to 31**.
 
 ### Reflections
-_[2–4 sentences: where Code0 saved time, where it was wrong or needed correcting, and how you'd use it next time.]_
+Code0 was best at **navigating and explaining** the codebase: Task 1 took about a minute and its file and line references were accurate. On the larger refactor it got to a good result, but only after a long, error-prone process, and its final summary still contained a bug and a false claim. That makes reviewing its output a required step, not an optional one.
+
+I'll be transparent about the tooling. The initial project was built with AI assistance (Claude), and I also used Claude as a second reviewer of Code0's output in Tasks 2 and 3, which is how the unhandled rejection was caught and fixed. Next time I'd give Code0 smaller, single-component prompts, because the free model hit its daily request limit during Task 2, and I'd ask it for a failing test *before* any fix.
 
 ---
 

@@ -150,6 +150,16 @@ describe('Listing and stats', () => {
     expect(page.body.meta).toMatchObject({ page: 2, limit: 2, total: 3, pages: 2 });
   });
 
+  test('department filter is case-insensitive and matches canonical spelling', async () => {
+    await addPatient({ name: 'Anjali', department: 'Eye' })
+    // lowercase query should still match the stored canonical "Eye"
+    const res = await request(app).get(`/api/camps/${campId}/patients?department=eye`)
+      .set(auth(token))
+    expect(res.status).toBe(200)
+    expect(res.body.data.map((p) => p.name)).toEqual(['Anjali'])
+    expect(res.body.data[0].department).toBe('Eye') // stored with canonical spelling
+  });
+
   test('search input with regex characters does not crash', async () => {
     const res = await request(app).get(`/api/camps/${campId}/patients?q=(.*`).set(auth(token));
     expect(res.status).toBe(200);
